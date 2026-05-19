@@ -58,10 +58,6 @@ export class MCPServersRegistry {
     Promise<t.ParsedServerConfig | undefined>
   >();
 
-  /** Memoized YAML server names — set once after boot-time init, never changes. */
-  private yamlServerNames: Set<string> | null = null;
-  private yamlServerNamesPromise: Promise<Set<string>> | null = null;
-
   constructor(
     mongoose: typeof import('mongoose'),
     allowedDomains?: string[] | null,
@@ -163,9 +159,16 @@ export class MCPServersRegistry {
   }
 
   /**
-   * Returns all server configs visible to the given user.
-   * YAML and Config tiers are mutually exclusive by design (`ensureConfigServers` filters
-   * YAML names), so the spread order only matters for User DB (highest priority) overriding both.
+   * Returns the full server config map after merging YAML cache, Config-tier overrides,
+   * and User-DB entries.
+   *
+   * Precedence (lowest to highest): YAML cache > Config-tier overrides (success only) > User DB.
+   * Two guards keep the merge safe:
+   *   1. Config-tier entries carrying `inspectionFailed: true` never overlay an existing
+   *      base entry; the healthy base is preserved for the duration of the retry window.
+   *   2. User-DB entries (`source: 'user'`) are never replaced by Config-tier overlays.
+   * On a successful overlay the base entry's `source` field is preserved so downstream
+   * recovery logic routes to the correct storage location.
    */
   public async getAllServerConfigs(
     userId?: string,
@@ -175,7 +178,17 @@ export class MCPServersRegistry {
       return this.getBaseServerConfigs(userId);
     }
     const base = await this.getBaseServerConfigs(userId);
-    return { ...configServers, ...base };
+    const result: Record<string, t.ParsedServerConfig> = { ...base };
+    for (const [name, override] of Object.entries(configServers)) {
+      if (result[name]?.source === 'user') {
+        logger.debug(`[MCP][config][${name}] Admin override shadowed by user-tier entry`);
+        continue;
+      }
+      if (override.inspectionFailed && result[name]) continue;
+      const baseSource = result[name]?.source;
+      result[name] = baseSource ? { ...override, source: baseSource } : override;
+    }
+    return result;
   }
 
   /**
@@ -374,19 +387,10 @@ export class MCPServersRegistry {
       return {};
     }
 
-    const yamlNames = await this.getYamlServerNames();
-    const configServerEntries = Object.entries(resolvedMcpConfig).filter(
-      ([name]) => !yamlNames.has(name),
-    );
-
-    if (configServerEntries.length === 0) {
-      return {};
-    }
-
     const result: Record<string, t.ParsedServerConfig> = {};
 
     const settled = await Promise.allSettled(
-      configServerEntries.map(async ([serverName, rawConfig]) => {
+      Object.entries(resolvedMcpConfig).map(async ([serverName, rawConfig]) => {
         const parsed = await this.ensureSingleConfigServer(serverName, rawConfig);
         if (parsed) {
           result[serverName] = parsed;
@@ -550,8 +554,6 @@ export class MCPServersRegistry {
     await this.configCacheRepo.reset();
     await this.readThroughCache.clear();
     await this.readThroughCacheAll.clear();
-    this.yamlServerNames = null;
-    this.yamlServerNamesPromise = null;
   }
 
   public async removeServer(
@@ -578,32 +580,6 @@ export class MCPServersRegistry {
 
   private getReadThroughCacheKey(serverName: string, userId?: string): string {
     return userId ? `${serverName}::${userId}` : serverName;
-  }
-
-  /**
-   * Returns memoized YAML server names. Populated lazily on first call after boot/reset.
-   * YAML servers don't change after boot, so this avoids repeated `getAll()` calls.
-   * Uses promise deduplication to prevent concurrent cold-start double-fetch.
-   */
-  private getYamlServerNames(): Promise<Set<string>> {
-    if (this.yamlServerNames) {
-      return Promise.resolve(this.yamlServerNames);
-    }
-    if (this.yamlServerNamesPromise) {
-      return this.yamlServerNamesPromise;
-    }
-    this.yamlServerNamesPromise = this.cacheConfigsRepo
-      .getAll()
-      .then((configs) => {
-        this.yamlServerNames = new Set(Object.keys(configs));
-        this.yamlServerNamesPromise = null;
-        return this.yamlServerNames;
-      })
-      .catch((err) => {
-        this.yamlServerNamesPromise = null;
-        throw err;
-      });
-    return this.yamlServerNamesPromise;
   }
 
   /**
