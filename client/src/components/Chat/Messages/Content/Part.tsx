@@ -268,6 +268,7 @@ const Part = memo(function Part({
           auth={toolCall.auth}
           isLast={isLast}
           hideAttachments={hideAttachments}
+          toolCallId={toolCall.id}
         />
       );
     } else if (toolCall.type === ToolCallTypes.CODE_INTERPRETER) {
